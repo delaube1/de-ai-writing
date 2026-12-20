@@ -1,62 +1,46 @@
 # de-ai-writing
 
-用于消除中文技术文档、汇报材料、操作手册和方案说明中“AI 味”的 Agent Skill，附带反模式对照库与 Python 自动巡检脚本。
+辅助起草、修改和审阅中文论文、教程、报告与工作总结。重点是把论点、依据、步骤和结论写具体，减少无信息量的套话、排比、防杠、翻译腔与宣告式句式，同时保留作者观点、体裁规范、自然人类表达（白名单）和事实边界。
 
-## 适用范围
+本技能不判断文本是否由 AI 撰写，也不承诺外部 AI 检测分数或“无法识别”。文风建议是编辑线索，不是禁词清单；是否改动应结合语境和读者判断。
 
-- 适用文档：技术教程、运维与部署手册、架构方案、测试复盘、周报及立项汇报材料。
-- 不适用文档：遵循固定公文套红模板的行政文件，或明确要求口语、营销体裁的文案。
-
-目标不是强行口语化，而是删掉模板套话、空泛修饰和机械排版，保留事实依据与工程边界。
-
-## 目录结构
+## 文件
 
 ```text
 de-ai-writing/
-├── SKILL.md                  # 技能主说明（四步清洗流程与事实保真红线）
-├── references/
-│   └── ai-patterns.md        # 中文技术文档常见 AI 味反模式与改写对照库
-├── scripts/
-│   └── audit_ai_tone.py      # 自动巡检脚本（Python 3 标准库，零外部依赖）
+├── README.md
+├── SKILL.md
 ├── LICENSE
-└── README.md
+├── references/
+│   ├── ai-patterns.md
+│   └── source-notes.md
+└── scripts/
+    └── audit_ai_tone.py
 ```
 
-## 安装与使用
+## 安装
 
-### 作为 Agent Skill 使用
+将整个目录放进所用助手的技能目录，并按该助手的方式启用 `de-ai-writing`。Codex 用户可以将目录放在 `~/.codex/skills/de-ai-writing`；Windows 默认用户目录通常是 `%USERPROFILE%\.codex\skills\de-ai-writing`。
 
-将本仓库克隆到你的全局技能目录（以常见 Agent 目录为例）：
+## 可选的文本线索与节奏扫描
+
+脚本使用 Python 3 标准库，不需要安装依赖：
 
 ```bash
-git clone https://gitcode.com/delaube/de-ai-writing.git ~/.gemini/config/skills/de-ai-writing
+python scripts/audit_ai_tone.py path/to/document.md
+python scripts/audit_ai_tone.py path/to/document.md --json
 ```
 
-如果使用其他支持 `SKILL.md` 规范的编程助手（如 Claude Code、Cursor、Codex 等），将本仓库目录放到对应工具的 `skills/` 目录中，在对话中引用 `de-ai-writing` 技能并指定待改写的文档路径。
+脚本会跳过 YAML frontmatter、Markdown 标题、围栏代码块、行内代码、表格与引用块，报告预设词句/句式线索（套话、排比、防杠、提示语冒号、模糊权威归因、假深刻收尾、过长前置定语等），并附带正文句长均长、变异系数（CV）与显性连接词密度供人工复核。它不是 AI 检测器、质量评分或交稿门槛，无需为了清空命中项而修改合理表达；列表正文可扫描线索，但不计入节奏画像。
 
-### 单独运行巡检脚本
+旧自动化若依赖 `--strict` 可继续使用；该选项仅在命中少数 HIGH 提示时返回非零，不是文稿准入判断。
 
-`scripts/audit_ai_tone.py` 基于 Python 3 标准库实现，不依赖第三方包。脚本会自动跳过围栏代码块和行内代码，仅检测正文与标题。
+## 研究记录
 
-```bash
-python scripts/audit_ai_tone.py path/to/doc.md
-```
-
-常用参数：
-
-| 参数 | 说明 |
-| :--- | :--- |
-| `--strict` | 存在 `HIGH` 级别命中项时返回退出码 `1`，适合接入 CI 或提交前检查 |
-| `--json` | 以 JSON 格式输出统计结果与明细，便于二次处理 |
-
-输出分为三级：
-
-| 级别 | 检查重点 |
-| :--- | :--- |
-| `HIGH` | 空泛高频词（如 `赋能`、`抓手`、`闭环`）、路标废话、否定对称句式、宏大开场与升华结尾、指令回声 |
-| `MEDIUM` | 导游式预告句、高频“即可”、段首重复机械过渡词、`场景 A/B` 卡片式硬拆 |
-| `STYLE` | 装饰性 Emoji、堆砌式对称大标题、密集加粗列表、过多长破折号与水平分隔线 |
+维护参考汇总了中文媒体评论、小红书与 V2EX 讨论、36氪实操手册、开源项目自报的中文语料对照、B 站教程及学术检测平台实测报道。研究口径和限制见 [`references/source-notes.md`](references/source-notes.md)。
 
 ## 许可证
 
-本项目采用 [MIT License](./LICENSE) 开源。
+本项目采用 [MIT License](./LICENSE)。
+
+研究记录只引用或概述第三方材料；各来源仍适用其自身许可，未因本项目的 MIT 许可证而重新授权。

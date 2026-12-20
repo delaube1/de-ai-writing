@@ -1,436 +1,242 @@
 #!/usr/bin/env python3
-"""Audit Chinese technical/report Markdown or text files for common AI-writing tells.
-
-Skips fenced code blocks and inline code spans so shell commands, YAML keys,
-and raw error logs do not trigger false positives.
-"""
+"""Local editorial cues & rhythm profile for UTF-8 Chinese Markdown/text. No authorship scoring."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
 @dataclass
 class Finding:
-    severity: str  # HIGH, MEDIUM, STYLE
+    severity: str
     category: str
     line: int
     match: str
     excerpt: str
+    suggestion: str
 
 
-HIGH_BUZZWORDS = [
-    r"赋能",
-    r"抓手",
-    r"生态闭环",
-    r"业务闭环",
-    r"形成闭环",
-    r"底层逻辑",
-    r"组合拳",
-    r"全方位",
-    r"多维度",
-    r"深度融合",
-    r"无缝衔接",
-    r"无缝对接",
-    r"颠覆性",
-    r"里程碑式",
-    r"前所未有",
-    r"不容忽视",
-    r"强有力支撑",
-    r"保驾护航",
-    r"显著提升",
-    r"全面提升",
-    r"大幅跃升",
-    r"核心引擎",
-    r"立体化格局",
-    r"高质量发展",
-    r"质效",
-    r"游刃有余",
-    r"如虎添翼",
-    r"锦上添花",
-    r"重塑.{0,8}(格局|体验|范式|生态|架构)",
-    r"打造.{0,12}(底座|基座|生态|闭环|引擎)",
+# HIGH only controls the opt-in legacy --strict exit code, never authorship.
+RULES = [
+    ('HIGH', 'buzzword', r'全方位赋能|强有力支撑|保驾护航|迈上新台阶|开启新篇章|大幅跃升',
+     '写清实际变化。没有依据的评价可以删掉。'),
+    ('MEDIUM', 'buzzword', r'(?<!全方位)赋能|抓手|(?:形成|业务|生态)闭环|多维度|无缝衔接|全面提升|底层逻辑',
+     '若是术语就保留；否则看能否写出具体对象和动作。'),
+    ('MEDIUM', 'filler', r'值得注意的是|不可否认|毋庸置疑|显而易见|众所周知|总而言之|综上所述|展望未来|随着[^，。！？；]{1,24}(?:飞速|迅猛|蓬勃)发展',
+     '删掉引导语后，是否仍能看懂后面的判断？'),
+    ('MEDIUM', 'hedging', r'在(?:某种|一定)程度上(?:或许|可能|也许)?|(?:可能|也许|或许)(?:会)?在(?:某种|一定)程度上|(?:具体情况|实际情况)(?:还需|需要|需)?具体分析|(?:视|因)(?:具体|实际)?情况(?:而定|而异)|(?:还需|需要|需)?(?:根据|结合)(?:具体|实际)[^，。！？；]{0,15}(?:综合|具体|辩证|灵活)(?:判断|评估|考虑|分析|看待|处理)|不能一概而论|仅供参考[，,]请[^。！？；]{0,10}(?:判断|甄别)',
+     '能指出哪种条件会改变结论或操作吗？保留证据的限度，删掉多余的保险话。'),
+    ('MEDIUM', 'prebuttal', r'(?:当然[，,]\s*)?(?:这|这里|我|我们)?(?:也)?(?:并不意味着|并不是说|并非要否定|无意否定|不代表所有|并非否定)',
+     '这是否回应了真实误读？若只是在预防反驳，直接写判断及其适用范围。'),
+    ('MEDIUM', 'symmetry', r'(?:并?不是|并非)[^。！？；]{1,42}?[，,]\s*而是|不仅[^。！？；]{1,42}?[，,]\s*(?:而且|更是|更能|还)',
+     '比较两边的信息；纠正真实误解时保留，先立伪误解再推翻或空泛拔高时直接写事实。'),
+    ('MEDIUM', 'colon_reveal', r'(?:核心|关键|本质|真相|结论|原因|重点)(?:是|在于|如下)[：:]|一句话总结[：:]',
+     '去掉宣告式提示语冒号后，直接陈述后面的观点通常更自然。'),
+    ('MEDIUM', 'weasel_attr', r'(?:业内|业界|专家|学者|市场|大众)普遍认为|多项研究表明|相关研究表明|有学者指出|相关数据显示',
+     '无出处的模糊权威归因。补出具体来源/数据，或改为作者自己的判断。'),
+    ('MEDIUM', 'fake_profound', r'这才是(?:真正的)?关键|这正是[^，。！？；]{1,16}的意义|标志着[^，。！？；]{1,18}(?:关键一步|重要里程碑|新阶段)|答案(?:早已|就)藏在',
+     '检查是否为段末强行拔高或假深刻金句；无新增信息时删去。'),
+    ('MEDIUM', 'announcer_tone', r'(?:接下来|下面)[，,]?(?:我|我们)?(?:就|将|来|会){0,3}(?:为|给|带|手把手|详细|介绍|演示|讲解)|只需[^。！？；]{1,32}即可',
+     '能否直接给出读者需要做的事或判断条件？'),
+    ('HIGH', 'prompt_echo', r'(?:按照|根据|按)(?:您|你)的(?:写作|改写|润色|格式)?要求[，,]\s*(?:我|下面|以下|这里|这是)|作为一(?:个|名)\s*(?:AI|人工智能)(?:语言)?(?:模型|助手)',
+     '面向读者的成稿通常无需复述写作指令。保留必要的署名或披露。'),
+    ('STYLE', 'long_modifier', r'[^，。！？；、,:：]{12,48}的[^，。！？；、,:：]{1,24}的',
+     '检查较长的连续前置修饰是否影响理解；地域列举、固定搭配和必要术语不必改。'),
+    ('STYLE', 'false_range', r'从[^，。！？；]{1,12}到[^，。！？；]{1,12}[，,、]\s*从[^，。！？；]{1,12}到[^，。！？；]{1,12}',
+     '核对前后范围是否确有递进或覆盖关系；若只是堆砌抽象概念，改写具体对象。'),
+    ('STYLE', 'scenario_card', r'^\s*\*\*场景\s*[A-Z一二三四五六七八九十0-9]+[：:]',
+     '若标题只起编号作用，可直接写任务名。'),
 ]
-
-HIGH_FILLERS = [
-    r"值得注意的是",
-    r"不可否认",
-    r"毋庸置疑",
-    r"显而易见",
-    r"总而言之",
-    r"综上所述",
-    r"由此可见",
-    r"众所周知",
-    r"不言而喻",
-    r"归根结底",
-    r"毫无疑问",
-    r"展望未来",
-    r"砥砺前行",
-    r"迈上新台阶",
-    r"开启新篇章",
-    r"让我们共同期待",
-    r"迎接更加美好的",
-    r"随着.{1,20}(飞速|快速|不断|蓬勃)?发展",
-    r"在当今.{1,20}背景下",
-    r"在某种程度上",
-    r"需要根据实际情况综合评估",
-    r"结合实际.{0,12}综合评估",
-]
-
-HIGH_PROMPT_ECHO = [
-    r"全用.{0,12}(Shell|命令|命令行).{0,6}完成",
-    r"全程纯\s*(?:Shell|Bash|命令行)",
-    r"不(需要|用)(碰|写|编写).{0,10}(Python|py|脚本|代码)",
-    r"无需(编写|修改|碰).{0,10}(Python|py|脚本|代码)",
-    r"不需要写任何.{0,10}(脚本|代码)",
-]
-
-HIGH_SYMMETRY = [
-    r"不仅仅是?.{1,30}更是",
-    r"不是简单的?.{1,25}而是",
-    r"不仅.{1,25}(而且|还|更能|也能)",
-    r"一方面.{1,35}另一方面",
-]
-
-MEDIUM_ANNOUNCER = [
-    r"以下[一二三四五六七八九十\d]+[类种项个点条组].{0,18}(改动|操作|步骤|场景|细节|问题|命令)",
-    r"(用|通过|运行|执行)以下.{0,14}(命令|步骤).{0,6}即可",
-    r"只需.{1,24}即可",
-    r"下面(我们)?(将|就来|通过).{0,16}(介绍|展示|演示|完成)",
-    r"接下来(我们)?(将|就).{0,16}(介绍|展示|演示|进入)",
-]
-
-SCENARIO_CARD_RE = re.compile(r"^\s*\*\*场景\s*[A-Za-z0-9一二三四五六七八九十]+[：:]")
-STACKED_HEADING_RE = re.compile(r"^#{2,3}\s+(?:[一二三四五六七八九十]+、|\d+(?:\.\d+)*[、.\s]+)?[^#\n]*、[^#\n]*与[^#\n]*$")
-
-EMOJI_RE = re.compile(
-    "["
-    "\U0001F300-\U0001F6FF"
-    "\U0001F900-\U0001FAFF"
-    "\u2600-\u26FF"
-    "\u2700-\u27BF"
-    "]+"
-)
-
-MEDIUM_TRANSITIONS = re.compile(r"^\s*(?:此外|另外|与此同时|同时|进而|从而|换言之)[，,、\s]")
-MEDIUM_ENUM_SEQ = re.compile(r"^\s*(?:首先|其次|再次|最后)[，,、\s]")
-BOLD_LEAD_BULLET = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\*\*[^*]{2,20}\*\*\s*[：:]")
-INLINE_CODE_RE = re.compile(r"`[^`]*`")
-MD_LINK_URL_RE = re.compile(r"\]\([^)]+\)")
+PATTERNS = [(level, key, re.compile(expr), tip) for level, key, expr, tip in RULES]
+FENCE = re.compile(r'^\s*(`{3,}|~{3,})(.*)$')
+INLINE = re.compile(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\n]|\([^()\n]*\))*\)|https?://[^\s<>，。]+')
+MASKED_SPAN = '\uE000'
+BOLD = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+\*\*[^*]{2,24}\*\*\s*[：:]')
+HEAD = re.compile(r'^\s*#{1,6}\s')
+LIST = re.compile(r'^\s*(?:[-*+]|\d+[.)、])\s+')
+STARTER = re.compile(r'^(?:首先|其次|再次|最后|此外|另外|与此同时|进而|从而|换言之)[，,、\s]')
+CONNECTOR = re.compile(r'(?:首先|其次|再次|最后|此外|另外|然而|因此|与此同时|进而|从而|换言之|总之|综上所述)(?=[，,、\s])')
+CJK_OR_WORD = re.compile(r'[\u4e00-\u9fffA-Za-z0-9]')
 
 
-def strip_inline_code(line: str) -> str:
-    cleaned = INLINE_CODE_RE.sub("", line)
-    cleaned = MD_LINK_URL_RE.sub("]()", cleaned)
-    return cleaned
-
-
-def audit_file(path: Path) -> tuple[list[Finding], dict[str, int]]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    lines = text.splitlines()
-
-    findings: list[Finding] = []
-    in_code_fence = False
-    fence_marker = ""
-
-    transition_lines: list[tuple[int, str]] = []
-    enum_lines: list[tuple[int, str]] = []
-    bold_bullet_run: list[int] = []
-    jike_lines: list[int] = []
-    stacked_headings: list[tuple[int, str]] = []
-    hr_count = 0
-    emdash_count = 0
-    prose_lines = 0
-
-    def flush_bold_run() -> None:
-        if len(bold_bullet_run) >= 3:
-            findings.append(
-                Finding(
-                    severity="MEDIUM",
-                    category="bold_lead_list",
-                    line=bold_bullet_run[0],
-                    match=f"连续 {len(bold_bullet_run)} 行“加粗短语+冒号”列表",
-                    excerpt=lines[bold_bullet_run[0] - 1].strip()[:80],
-                )
-            )
-        bold_bullet_run.clear()
-
-    start_line = 0
-    if lines and lines[0].strip() == "---":
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                start_line = i + 1
+def clean_lines(lines: list[str]):
+    """Keep physical line numbers. None breaks a run; blank lines separate paragraphs."""
+    start = 0
+    if lines and lines[0].strip() == '---':
+        for i, row in enumerate(lines[1:], 1):
+            if row.strip() in ('---', '...'):
+                if any(re.match(r'^[\w.-]+\s*:', item) for item in lines[1:i]):
+                    start = i + 1
                 break
-
-    for idx, raw in enumerate(lines[start_line:], start_line + 1):
-        stripped = raw.strip()
-
-        # Handle fenced code blocks (``` or ~~~)
-        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-        if fence_match:
-            flush_bold_run()
-            marker = fence_match.group(1)[0]
-            if not in_code_fence:
-                in_code_fence = True
-                fence_marker = marker
-            elif marker == fence_marker:
-                in_code_fence = False
-                fence_marker = ""
-            continue
-
-        if in_code_fence:
-            continue
-
-        if re.match(r"^([-*_])\1{2,}\s*$", stripped):
-            flush_bold_run()
-            hr_count += 1
-            continue
-
-        cleaned = strip_inline_code(raw)
-        if not stripped:
-            flush_bold_run()
-            continue
-
-        prose_lines += 1
-
-        # Track consecutive bold-lead-in bullets
-        if BOLD_LEAD_BULLET.match(raw):
-            bold_bullet_run.append(idx)
+    fence = ''
+    for number, line in enumerate(lines[start:], start + 1):
+        found = FENCE.match(line)
+        if fence:
+            if found and found[1][0] == fence[0] and len(found[1]) >= len(fence) and not found[2].strip():
+                fence = ''
+            yield number, None
+        elif found:
+            fence = found[1]
+            yield number, None
+        elif line.lstrip().startswith(('>', '|')) or re.fullmatch(r'\s*([-*_])\1{2,}\s*', line):
+            yield number, None
         else:
-            flush_bold_run()
+            # Preserve physical offsets while marking excluded spans so a rule
+            # cannot accidentally match across the masked code/link content.
+            yield number, INLINE.sub(lambda match: MASKED_SPAN * len(match[0]), line)
 
-        # HIGH: Emoji in prose/headers
-        for m in EMOJI_RE.finditer(cleaned):
-            findings.append(
-                Finding(
-                    severity="HIGH",
-                    category="emoji",
-                    line=idx,
-                    match=m.group(0),
-                    excerpt=stripped[:80],
-                )
-            )
 
-        # HIGH: Buzzwords
-        for pat in HIGH_BUZZWORDS:
-            for m in re.finditer(pat, cleaned):
-                findings.append(
-                    Finding(
-                        severity="HIGH",
-                        category="buzzword",
-                        line=idx,
-                        match=m.group(0),
-                        excerpt=stripped[:80],
-                    )
-                )
+def lead(text: str) -> str:
+    text = text.lstrip('“"\'「『（(')
+    if STARTER.match(text):
+        return '顺序词' if text.startswith(('首先', '其次', '再次', '最后')) else '连接词'
+    if text.startswith(('既要', '也要', '更要', '还要', '又要')):
+        return '要字句'
+    if text.startswith(('既能', '也能', '更能', '还能', '又能')):
+        return '能字句'
+    if text.startswith('从') and '到' in text:
+        return '从…到…'
+    if len(text) >= 4 and re.match(r'^[\u4e00-\u9fff]{2}', text):
+        return text[:2]
+    return ''
 
-        # HIGH: Filler / signpost phrases
-        for pat in HIGH_FILLERS:
-            for m in re.finditer(pat, cleaned):
-                findings.append(
-                    Finding(
-                        severity="HIGH",
-                        category="filler",
-                        line=idx,
-                        match=m.group(0),
-                        excerpt=stripped[:80],
-                    )
-                )
 
-        # HIGH: Negative parallelism / symmetry formulas
-        for pat in HIGH_SYMMETRY:
-            for m in re.finditer(pat, cleaned):
-                findings.append(
-                    Finding(
-                        severity="HIGH",
-                        category="symmetry",
-                        line=idx,
-                        match=m.group(0),
-                        excerpt=stripped[:80],
-                    )
-                )
+def audit_file(path: Path) -> tuple[list[Finding], dict[str, int | float]]:
+    return audit_text(path.read_text(encoding='utf-8-sig'))
 
-        # HIGH: Prompt echo / self-congratulatory tool commentary
-        for pat in HIGH_PROMPT_ECHO:
-            for m in re.finditer(pat, cleaned, re.IGNORECASE):
-                findings.append(
-                    Finding(
-                        severity="HIGH",
-                        category="prompt_echo",
-                        line=idx,
-                        match=m.group(0),
-                        excerpt=stripped[:80],
-                    )
-                )
 
-        # MEDIUM: Tour-guide announcer phrases & "只需...即可"
-        for pat in MEDIUM_ANNOUNCER:
-            for m in re.finditer(pat, cleaned):
-                findings.append(
-                    Finding(
-                        severity="MEDIUM",
-                        category="announcer_tone",
-                        line=idx,
-                        match=m.group(0),
-                        excerpt=stripped[:80],
-                    )
-                )
+def audit_text(text: str) -> tuple[list[Finding], dict[str, int | float]]:
+    lines = text.splitlines()
+    results: list[Finding] = []
+    prose = 0
+    total_chars = 0
+    connector_hits = 0
+    sentence_lens: list[int] = []
+    runs: dict[str, list[tuple[int, str]]] = {'clause': [], 'bold': [], 'jike': []}
 
-        # MEDIUM: Rigid "场景 A / 场景 B" card headers
-        if SCENARIO_CARD_RE.match(cleaned):
-            findings.append(
-                Finding(
-                    severity="MEDIUM",
-                    category="scenario_card",
-                    line=idx,
-                    match=cleaned[:16],
-                    excerpt=stripped[:80],
-                )
-            )
+    def add(level, category, number, matched, tip, pos: int | None = None):
+        raw = lines[number - 1]
+        idx = pos if pos is not None else raw.find(matched)
+        left = max(0, idx - 25) if idx >= 0 else 0
+        excerpt_source = INLINE.sub(lambda span: ' ' * len(span[0]), raw)
+        results.append(Finding(level, category, number, matched,
+                               excerpt_source[left:left + 100].strip(), tip))
 
-        # Track "即可" overuse & stacked "A、B与C" headings
-        if "即可" in cleaned:
-            jike_lines.append(idx)
-        if STACKED_HEADING_RE.match(cleaned):
-            stacked_headings.append((idx, stripped))
+    def push(key, number, token=''):
+        run = runs[key]
+        if run and run[-1][1] != token:
+            first, label = run[0]
+            if len(run) >= (4 if key == 'jike' else 3):
+                category, tip = {
+                    'bold': ('bold_lead_list', '若不是便于查找的标签，考虑直接写条目内容。'),
+                    'jike': ('jike_overuse', '合并重复预告，保留必要的操作和结果。'),
+                    'clause': ('parallelism', '若各项只是同义强调，留具体动作；步骤、条件和独立证据可以并列。'),
+                }[key]
+                if key == 'clause' and label in ('顺序词', '连接词'):
+                    category = 'mechanical_enum' if label == '顺序词' else 'mechanical_transition'
+                add('STYLE' if key == 'bold' else 'MEDIUM', category, first,
+                    f'连续 {len(run)} 处「{label}」（L{first}–L{run[-1][0]}）', tip)
+            run.clear()
+        if token:
+            run.append((number, token))
 
-        # MEDIUM: Mechanical opening transitions & first/second/last sequences
-        m_tr = MEDIUM_TRANSITIONS.match(cleaned)
-        if m_tr:
-            transition_lines.append((idx, m_tr.group(0).strip()))
+    for number, text in clean_lines(lines):
+        if text is None or not text.strip() or HEAD.match(text):
+            for key in runs:
+                push(key, number)
+            continue
+        for level, category, pattern, tip in PATTERNS:
+            for m in pattern.finditer(text):
+                if MASKED_SPAN in m[0]:
+                    continue
+                if category == 'colon_reveal' and LIST.match(text):
+                    prefix = LIST.sub('', text[:m.start()], count=1)
+                    if not prefix.strip(' \t*_'):
+                        continue
+                add(level, category, number, m[0], tip, pos=m.start())
+        push('bold', number, '加粗标签' if BOLD.match(text) else '')
+        if not LIST.match(text):
+            prose += 1
+            total_chars += len(CJK_OR_WORD.findall(text))
+            connector_hits += len(CONNECTOR.findall(text))
+            for sentence in re.split(r'[。；！？;!?]+', text):
+                cleaned = sentence.strip()
+                if not cleaned:
+                    continue
+                slen = len(CJK_OR_WORD.findall(cleaned))
+                if slen >= 2:
+                    sentence_lens.append(slen)
+                push('jike', number, '即可' if '即可' in cleaned else '')
+                # An opening connective and its clause count once, not as two cues.
+                if STARTER.match(cleaned):
+                    push('clause', number, lead(cleaned))
+                else:
+                    for part in re.split('[，,]', cleaned):
+                        push('clause', number, lead(part.strip()))
+        else:
+            push('clause', number)
+            push('jike', number)
+    for key in runs:
+        push(key, len(lines) + 1)
 
-        m_en = MEDIUM_ENUM_SEQ.match(cleaned)
-        if m_en:
-            enum_lines.append((idx, m_en.group(0).strip()))
-
-        # STYLE: Em-dash density
-        emdash_count += cleaned.count("——")
-
-    flush_bold_run()
-
-    if len(transition_lines) >= 3:
-        for line_no, tok in transition_lines:
-            findings.append(
-                Finding(
-                    severity="MEDIUM",
-                    category="mechanical_transition",
-                    line=line_no,
-                    match=tok,
-                    excerpt=lines[line_no - 1].strip()[:80],
-                )
-            )
-
-    if len(enum_lines) >= 2:
-        for line_no, tok in enum_lines:
-            findings.append(
-                Finding(
-                    severity="MEDIUM",
-                    category="mechanical_enum",
-                    line=line_no,
-                    match=tok,
-                    excerpt=lines[line_no - 1].strip()[:80],
-                )
-            )
-
-    if len(jike_lines) >= 4:
-        findings.append(
-            Finding(
-                severity="MEDIUM",
-                category="jike_overuse",
-                line=jike_lines[0],
-                match=f"全文出现 {len(jike_lines)} 行含“即可”（行号: {', '.join(map(str, jike_lines[:8]))}）",
-                excerpt="高频“……即可”带有明显 AI 导游腔，建议多数改为直接陈述句",
-            )
-        )
-
-    if len(stacked_headings) >= 2:
-        for line_no, htext in stacked_headings:
-            findings.append(
-                Finding(
-                    severity="STYLE",
-                    category="stacked_heading",
-                    line=line_no,
-                    match=htext,
-                    excerpt="多个“A、B 与 C”堆砌式标题易显模板感，建议精简为短标题",
-                )
-            )
-
-    if emdash_count >= 6:
-        findings.append(
-            Finding(
-                severity="STYLE",
-                category="emdash_overuse",
-                line=1,
-                match=f"全文出现 {emdash_count} 处破折号（——）",
-                excerpt="建议控制在 5 处以内，优先用逗号、句号或括号断句",
-            )
-        )
-
-    if hr_count >= 5:
-        findings.append(
-            Finding(
-                severity="STYLE",
-                category="hr_overuse",
-                line=1,
-                match=f"全文出现 {hr_count} 条水平分隔线",
-                excerpt="过多分隔线会增加机器模板感，靠标题层级区分即可",
-            )
-        )
-
-    summary = {
-        "HIGH": sum(1 for f in findings if f.severity == "HIGH"),
-        "MEDIUM": sum(1 for f in findings if f.severity == "MEDIUM"),
-        "STYLE": sum(1 for f in findings if f.severity == "STYLE"),
-        "prose_lines": prose_lines,
+    results.sort(key=lambda hit: hit.line)
+    summary: dict[str, int | float] = {
+        level: sum(hit.severity == level for hit in results) for level in ('HIGH', 'MEDIUM', 'STYLE')
     }
-    return findings, summary
+    summary['prose_lines'] = prose
+    summary['total_chars'] = total_chars
+    summary['sentence_count'] = len(sentence_lens)
+    if sentence_lens:
+        mean = sum(sentence_lens) / len(sentence_lens)
+        var = sum((x - mean) ** 2 for x in sentence_lens) / len(sentence_lens)
+        summary['avg_sentence_len'] = round(mean, 1)
+        summary['sentence_len_cv'] = round(math.sqrt(var) / mean, 3) if mean else 0.0
+    else:
+        summary['avg_sentence_len'] = 0.0
+        summary['sentence_len_cv'] = 0.0
+    summary['connector_per_1k'] = round(connector_hits * 1000 / total_chars, 2) if total_chars else 0.0
+    return results, summary
 
 
 def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    parser = argparse.ArgumentParser(description="检查文档中常见的 AI 味词句与排版痕迹")
-    parser.add_argument("target", type=Path, help="待检查的 Markdown 或文本文件路径")
-    parser.add_argument("--strict", action="store_true", help="存在 HIGH 命中时返回退出码 1")
-    parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出结果")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+    parser = argparse.ArgumentParser(description='定位中文稿件中值得复核的表达、重复句式与节奏画像。只读，不测 AI 率。')
+    parser.add_argument('target', type=Path, help='UTF-8 Markdown 或纯文本文件；用 - 从标准输入读取')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='输出结构化的行号、原句、节奏画像与编辑建议')
+    parser.add_argument('--strict', action='store_true', help='兼容原有自动化：有 HIGH 提示时返回 1')
     args = parser.parse_args()
-
-    if not args.target.is_file():
-        print(f"错误：找不到文件 {args.target}", file=sys.stderr)
-        return 2
-
-    findings, summary = audit_file(args.target)
-
-    if args.as_json:
-        print(
-            json.dumps(
-                {"file": str(args.target), "summary": summary, "findings": [asdict(f) for f in findings]},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-    else:
-        print(f"文件: {args.target}")
-        print(
-            f"统计: HIGH={summary['HIGH']} | MEDIUM={summary['MEDIUM']} | STYLE={summary['STYLE']} "
-            f"(正文非空行: {summary['prose_lines']})"
-        )
-        if not findings:
-            print("结果: 通过，未发现明显 AI 味高风险特征。")
+    try:
+        if str(args.target) == '-':
+            findings, summary = audit_text(sys.stdin.buffer.read().decode('utf-8-sig'))
         else:
-            for f in findings:
-                print(f"[{f.severity}][{f.category}] L{f.line}: {f.match} -> {f.excerpt}")
+            findings, summary = audit_file(args.target)
+    except (OSError, UnicodeError) as err:
+        print(f'读取失败：{args.target}，请检查路径、权限和 UTF-8 编码。{err}', file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps({'file': str(args.target), 'summary': summary,
+                          'findings': [asdict(item) for item in findings]}, ensure_ascii=False, indent=2))
+    else:
+        print(f'{args.target}：{len(findings)} 条编辑提示。按原意取舍，不代表 AI 率。')
+        if summary['sentence_count']:
+            print(
+                f"节奏画像（仅供参考）：正文 {summary['total_chars']} 字，"
+                f"{summary['sentence_count']} 句，均长 {summary['avg_sentence_len']} 字，"
+                f"句长变异系数 CV={summary['sentence_len_cv']}，"
+                f"显性连接词 {summary['connector_per_1k']}/千字。"
+            )
+        for hit in findings:
+            print(f'L{hit.line} [{hit.category}] {hit.match}：{hit.suggestion}\n  {hit.excerpt}')
+    return int(args.strict and summary['HIGH'] > 0)
 
-    if args.strict and summary["HIGH"] > 0:
-        return 1
-    return 0
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())
