@@ -9,6 +9,7 @@ import math
 import re
 import sys
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -22,47 +23,81 @@ class Finding:
     suggestion: str
 
 
+MASKED_SPAN = '\uE000'
+# A single limit can carry the most useful information in a paragraph. Only
+# flag a combination, a repeated ending, or a specific rhetorical formulation.
+SENTENCE_CHAR = rf'[^。！？；;!?{MASKED_SPAN}]'
+CLAUSE_CHAR = rf'[^，,。！？；;!?{MASKED_SPAN}]'
+SCOPE_OBJECT = rf'(?:把|将){CLAUSE_CHAR}{{1,32}}?'
+SCOPE_VERB = r'(?:归结[为于]|归因于|归咎于|理解为|解释为|等同于|视为|看作)'
+SIMPLIFY = r'(?:简单|单纯|一概|笼统)地?'
+LIMIT = (
+    r'(?:不等于|不代表|不意味着|(?:不能|无法|不足以)(?:据此|由此|因此|直接)?'
+    rf'(?:证明|说明|代表|推断|推及|断言|判断|认定|认为|排除|得出|(?:{SCOPE_OBJECT})?{SCOPE_VERB}))'
+)
+# INLINE masks a Markdown link starting at "](". A numeric link label at
+# the very end counts as a citation, but masked text never joins clauses.
+CITE_NUMBERS = r'\d+(?:\s*[-–—,，、]\s*\d+)*'
+CITATION = rf'(?:\[\^?{CITE_NUMBERS}(?:\]|{MASKED_SPAN}{{3,}})|［{CITE_NUMBERS}］)'
+END_MARKS = r'[。！？；;!?”’」』）)*]{0,6}'
+LIMIT_END = re.compile(
+    rf'{LIMIT}{CLAUSE_CHAR}{{0,60}}{END_MARKS}(?:\s*{CITATION}{END_MARKS})*\s*$'
+)
+
+
 # HIGH only controls the opt-in legacy --strict exit code, never authorship.
 RULES = [
     ('HIGH', 'buzzword', r'全方位赋能|强有力支撑|保驾护航|迈上新台阶|开启新篇章|大幅跃升',
      '写清实际变化。没有依据的评价可以删掉。'),
     ('MEDIUM', 'buzzword', r'(?<!全方位)赋能|抓手|(?:形成|业务|生态)闭环|多维度|无缝衔接|全面提升|底层逻辑',
-     '若是术语就保留；否则看能否写出具体对象和动作。'),
+     '专业术语可以保留。若只是笼统的评价，写清谁做了什么。'),
     ('MEDIUM', 'filler', r'值得注意的是|不可否认|毋庸置疑|显而易见|众所周知|总而言之|综上所述|展望未来|随着[^，。！？；]{1,24}(?:飞速|迅猛|蓬勃)发展',
      '删掉引导语后，是否仍能看懂后面的判断？'),
     ('MEDIUM', 'hedging', r'在(?:某种|一定)程度上(?:或许|可能|也许)?|(?:可能|也许|或许)(?:会)?在(?:某种|一定)程度上|(?:具体情况|实际情况)(?:还需|需要|需)?具体分析|(?:视|因)(?:具体|实际)?情况(?:而定|而异)|(?:还需|需要|需)?(?:根据|结合)(?:具体|实际)[^，。！？；]{0,15}(?:综合|具体|辩证|灵活)(?:判断|评估|考虑|分析|看待|处理)|不能一概而论|仅供参考[，,]请[^。！？；]{0,10}(?:判断|甄别)',
-     '能指出哪种条件会改变结论或操作吗？保留证据的限度，删掉多余的保险话。'),
-    ('MEDIUM', 'prebuttal', r'(?:当然[，,]\s*)?(?:这|这里|我|我们)?(?:也)?(?:并不意味着|并不是说|并非要否定|无意否定|不代表所有|并非否定)',
+     '哪种条件会改变结论或操作？写明这个条件，保留与证据相符的把握程度。'),
+    ('MEDIUM', 'prebuttal', r'(?:当然[，,]\s*)?(?:这|这里|我|我们)?(?:也)?(?:并不意味着|并不是说|并非要否定|无意否定|并非否定)',
      '这是否回应了真实误读？若只是在预防反驳，直接写判断及其适用范围。'),
-    ('MEDIUM', 'symmetry', r'(?:并?不是|并非)[^。！？；]{1,42}?[，,]\s*而是|不仅[^。！？；]{1,42}?[，,]\s*(?:而且|更是|更能|还)',
-     '比较两边的信息；纠正真实误解时保留，先立伪误解再推翻或空泛拔高时直接写事实。'),
+    ('STYLE', 'defensive_scope',
+     rf'(?:不能|不宜|不应)(?:(?:{SCOPE_OBJECT}{SIMPLIFY}|{SIMPLIFY}(?:{SCOPE_OBJECT})?){SCOPE_VERB}'
+     rf'|{SCOPE_OBJECT}(?:归结[为于]|归因于)(?:单一|唯一|同一)(?:原因|因素))',
+     '前文在讨论这个解释吗？若只交代现象，可停在事实处。保留有依据且影响理解的限定。'),
+    ('STYLE', 'caveat_chain', rf'{LIMIT}{SENTENCE_CHAR}{{1,48}}?{LIMIT}',
+     '这些否定分别约束哪个判断？直接交代证据能说明什么，保留必要的区别和限制。'),
+    ('STYLE', 'generic_balance',
+     r'(?:另一方面[，,]?[也还]?(?:应当|应|要|需要)(?:看到|正视)(?:其|它的|存在的)?(?:不足|局限|问题)'
+     r'|(?:仍需|还需|需要|值得|应当|要)(?:理性|辩证)地?看待)(?=[。！？；;!?]|$)',
+     '前后是否有具体得失？保留反例和不利结果，无信息的两面话可以删去。'),
+    ('MEDIUM', 'symmetry',
+     rf'(?:并?不是|并非){SENTENCE_CHAR}{{1,42}}?(?:[，,]\s*)?(?<!反)而是'
+     rf'|不仅{SENTENCE_CHAR}{{1,42}}?[，,]\s*(?:而且|更是|更能|还)',
+     '这组对比能纠正什么误解，或补充哪项事实？若两边都没有说清，回到原稿找依据。'),
     ('MEDIUM', 'colon_reveal', r'(?:核心|关键|本质|真相|结论|原因|重点)(?:是|在于|如下)[：:]|一句话总结[：:]',
-     '去掉宣告式提示语冒号后，直接陈述后面的观点通常更自然。'),
+     '试着直接说后半句。若前面是方便查找的标签，就保留。'),
     ('MEDIUM', 'weasel_attr', r'(?:业内|业界|专家|学者|市场|大众)普遍认为|多项研究表明|相关研究表明|有学者指出|相关数据显示',
-     '无出处的模糊权威归因。补出具体来源/数据，或改为作者自己的判断。'),
+     '检查是否有具体来源或数据。缺出处就标出，别替作者认领这项判断。'),
     ('MEDIUM', 'fake_profound', r'这才是(?:真正的)?关键|这正是[^，。！？；]{1,16}的意义|标志着[^，。！？；]{1,18}(?:关键一步|重要里程碑|新阶段)|答案(?:早已|就)藏在',
-     '检查是否为段末强行拔高或假深刻金句；无新增信息时删去。'),
+     '这句评价有前文的事实支持吗？若只是重复夸赞，可以删去。'),
     ('MEDIUM', 'announcer_tone', r'(?:接下来|下面)[，,]?(?:我|我们)?(?:就|将|来|会){0,3}(?:为|给|带|手把手|详细|介绍|演示|讲解)|只需[^。！？；]{1,32}即可',
      '能否直接给出读者需要做的事或判断条件？'),
     ('HIGH', 'prompt_echo', r'(?:按照|根据|按)(?:您|你)的(?:写作|改写|润色|格式)?要求[，,]\s*(?:我|下面|以下|这里|这是)|作为一(?:个|名)\s*(?:AI|人工智能)(?:语言)?(?:模型|助手)',
      '面向读者的成稿通常无需复述写作指令。保留必要的署名或披露。'),
     ('STYLE', 'long_modifier', r'[^，。！？；、,:：]{12,48}的[^，。！？；、,:：]{1,24}的',
-     '检查较长的连续前置修饰是否影响理解；地域列举、固定搭配和必要术语不必改。'),
+     '能一眼看出是谁在做什么吗？读起来费力再拆句，保留必要的术语和限定。'),
     ('STYLE', 'false_range', r'从[^，。！？；]{1,12}到[^，。！？；]{1,12}[，,、]\s*从[^，。！？；]{1,12}到[^，。！？；]{1,12}',
-     '核对前后范围是否确有递进或覆盖关系；若只是堆砌抽象概念，改写具体对象。'),
+     '这几项有先后顺序或明确范围吗？若只是在换词重复，保留最具体的一项。'),
     ('STYLE', 'scenario_card', r'^\s*\*\*场景\s*[A-Z一二三四五六七八九十0-9]+[：:]',
      '若标题只起编号作用，可直接写任务名。'),
 ]
 PATTERNS = [(level, key, re.compile(expr), tip) for level, key, expr, tip in RULES]
 FENCE = re.compile(r'^\s*(`{3,}|~{3,})(.*)$')
 INLINE = re.compile(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\n]|\([^()\n]*\))*\)|https?://[^\s<>，。]+')
-MASKED_SPAN = '\uE000'
-BOLD = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+\*\*[^*]{2,24}\*\*\s*[：:]')
+BOLD = re.compile(r'^\s*(?:[-*+]|\d+[.)、])\s+\*\*[^*]{2,24}(?:\*\*\s*[：:]|[：:]\*\*)')
 HEAD = re.compile(r'^\s*#{1,6}\s')
 LIST = re.compile(r'^\s*(?:[-*+]|\d+[.)、])\s+')
 STARTER = re.compile(r'^(?:首先|其次|再次|最后|此外|另外|与此同时|进而|从而|换言之)[，,、\s]')
 CONNECTOR = re.compile(r'(?:首先|其次|再次|最后|此外|另外|然而|因此|与此同时|进而|从而|换言之|总之|综上所述)(?=[，,、\s])')
 CJK_OR_WORD = re.compile(r'[\u4e00-\u9fffA-Za-z0-9]')
+SHORT_CLAUSE = re.compile(r'[\u4e00-\u9fff]{6,18}')
 
 
 def clean_lines(lines: list[str]):
@@ -107,6 +142,57 @@ def lead(text: str) -> str:
     return ''
 
 
+def shared_middle(group: list[str]) -> str:
+    """Compare three short clauses. Leave matching leads to the existing check."""
+    if not all(SHORT_CLAUSE.fullmatch(s) for s in group):
+        return ''
+    if len({lead(s) for s in group}) == 1 or len({s[-2:] for s in group}) == 1:
+        return ''
+    a, b, c = sorted(group, key=len)
+    if len(c) > 2 * len(a):
+        return ''
+    # Find the longest shared span before checking its position. Trimming
+    # first could make a repeated prefix or suffix look like an interior word.
+    for size in range(len(a), 1, -1):
+        for start in range(len(a) - size + 1):
+            piece = a[start:start + size]
+            if piece not in b or piece not in c:
+                continue
+            if not all(piece in s[2:-2] for s in group):
+                return ''
+            # Check for numbered steps or time conditions before the shared
+            # action, without rejecting the same characters in its object.
+            timing = ('前', '后', '时')
+            if piece.startswith(timing) or all(
+                    s.startswith('第') or s.partition(piece)[0].endswith(timing) for s in group):
+                return ''
+            return piece
+    return ''
+
+
+def repeated_middles(parts: list[str]):
+    """Yield one location per run, including runs longer than three clauses."""
+    if len(parts) < 3:
+        return
+    clauses = [part.strip().strip('“”「」『』"') for part in parts]
+    i = offset = 0
+    while i + 2 < len(clauses):
+        shared = shared_middle(clauses[i:i + 3])
+        end = i + 1
+        if shared:
+            end = i + 3
+            while (end < len(clauses) and SHORT_CLAUSE.fullmatch(clauses[end])
+                   and shared in clauses[end][2:-2]):
+                end += 1
+            # A longer run can also contain a shorter, already flagged run
+            # of three identical openings. Keep the existing cue in that case.
+            leads = [lead(s) for s in clauses[i:end]]
+            if not any(x == y == z for x, y, z in zip(leads, leads[1:], leads[2:])):
+                yield offset, end - i, shared
+        offset += sum(len(s) + 1 for s in parts[i:end])
+        i = end
+
+
 def audit_file(path: Path) -> tuple[list[Finding], dict[str, int | float]]:
     return audit_text(path.read_text(encoding='utf-8-sig'))
 
@@ -118,36 +204,61 @@ def audit_text(text: str) -> tuple[list[Finding], dict[str, int | float]]:
     total_chars = 0
     connector_hits = 0
     sentence_lens: list[int] = []
-    runs: dict[str, list[tuple[int, str]]] = {'clause': [], 'bold': [], 'jike': []}
+    runs: dict[str, list[tuple[int, str, int]]] = {'clause': [], 'bold': [], 'jike': []}
+    last_prose_line: tuple[int, str] | None = None
+    limited_ends: list[tuple[int, int]] = []
+
+    @lru_cache(maxsize=1)
+    def excerpt_line(number: int) -> str:
+        # Redact only once even when a long paragraph has many findings.
+        return INLINE.sub(lambda span: ' ' * len(span[0]), lines[number - 1])
 
     def add(level, category, number, matched, tip, pos: int | None = None):
-        raw = lines[number - 1]
-        idx = pos if pos is not None else raw.find(matched)
-        left = max(0, idx - 25) if idx >= 0 else 0
-        excerpt_source = INLINE.sub(lambda span: ' ' * len(span[0]), raw)
+        left = max(0, pos - 25) if pos is not None else 0
         results.append(Finding(level, category, number, matched,
-                               excerpt_source[left:left + 100].strip(), tip))
+                               excerpt_line(number)[left:left + 100].strip(), tip))
 
-    def push(key, number, token=''):
+    def push(key, number, token='', pos=0):
         run = runs[key]
         if run and run[-1][1] != token:
-            first, label = run[0]
+            first, label, start = run[0]
             if len(run) >= (4 if key == 'jike' else 3):
                 category, tip = {
                     'bold': ('bold_lead_list', '若不是便于查找的标签，考虑直接写条目内容。'),
                     'jike': ('jike_overuse', '合并重复预告，保留必要的操作和结果。'),
-                    'clause': ('parallelism', '若各项只是同义强调，留具体动作；步骤、条件和独立证据可以并列。'),
+                    'clause': ('parallelism', '意思相同的几项可以合并。步骤、条件和独立证据可以并列。'),
                 }[key]
                 if key == 'clause' and label in ('顺序词', '连接词'):
                     category = 'mechanical_enum' if label == '顺序词' else 'mechanical_transition'
                 add('STYLE' if key == 'bold' else 'MEDIUM', category, first,
-                    f'连续 {len(run)} 处「{label}」（L{first}–L{run[-1][0]}）', tip)
+                    f'连续 {len(run)} 处「{label}」（L{first}–L{run[-1][0]}）', tip, start)
             run.clear()
         if token:
-            run.append((number, token))
+            run.append((number, token, pos))
+
+    def finish_paragraph(*, reset: bool):
+        """Blank lines separate paragraphs. A structural break ends the whole run."""
+        nonlocal last_prose_line
+        if last_prose_line is not None:
+            n, line = last_prose_line
+            marker = LIMIT_END.search(line)
+            if marker:
+                limited_ends.append((n, marker.start()))
+            else:
+                reset = True
+            last_prose_line = None
+        if reset:
+            if len(limited_ends) >= 3:
+                first, pos = limited_ends[0]
+                add('STYLE', 'repeated_caveat', first,
+                    f'连续 {len(limited_ends)} 段以否定式限定收尾（L{first}–L{limited_ends[-1][0]}）',
+                    '连读段尾，合并重复的限制。涉及不同证据或会影响单独阅读的条件须保留。', pos)
+            limited_ends.clear()
 
     for number, text in clean_lines(lines):
-        if text is None or not text.strip() or HEAD.match(text):
+        structural_break = text is None or HEAD.match(text) is not None
+        if structural_break or not text.strip():
+            finish_paragraph(reset=structural_break)
             for key in runs:
                 push(key, number)
             continue
@@ -162,26 +273,38 @@ def audit_text(text: str) -> tuple[list[Finding], dict[str, int | float]]:
                 add(level, category, number, m[0], tip, pos=m.start())
         push('bold', number, '加粗标签' if BOLD.match(text) else '')
         if not LIST.match(text):
+            last_prose_line = (number, text)
             prose += 1
             total_chars += len(CJK_OR_WORD.findall(text))
             connector_hits += len(CONNECTOR.findall(text))
-            for sentence in re.split(r'[。；！？;!?]+', text):
-                cleaned = sentence.strip()
+            for sentence in re.finditer(r'[^。；！？;!?]+', text):
+                cleaned = sentence[0].strip()
                 if not cleaned:
                     continue
                 slen = len(CJK_OR_WORD.findall(cleaned))
                 if slen >= 2:
                     sentence_lens.append(slen)
-                push('jike', number, '即可' if '即可' in cleaned else '')
+                pos = sentence.start()
+                jike = sentence[0].find('即可')
+                push('jike', number, '即可' if jike >= 0 else '', pos + jike)
                 # An opening connective and its clause count once, not as two cues.
+                parts = re.split('[，,]', sentence[0])
                 if STARTER.match(cleaned):
-                    push('clause', number, lead(cleaned))
+                    push('clause', number, lead(cleaned), pos)
                 else:
-                    for part in re.split('[，,]', cleaned):
-                        push('clause', number, lead(part.strip()))
+                    for part in parts:
+                        push('clause', number, lead(part.strip()), pos)
+                        pos += len(part) + 1
+                for offset, count, shared in repeated_middles(parts):
+                    add('STYLE', 'repeated_middle', number,
+                        f'连续 {count} 个分句中都有「{shared}」',
+                        '各句分别补充了什么？意思相同可以合并，分工、条件或步骤不同就保留。',
+                        sentence.start() + offset)
         else:
+            finish_paragraph(reset=True)
             push('clause', number)
             push('jike', number)
+    finish_paragraph(reset=True)
     for key in runs:
         push(key, len(lines) + 1)
 
@@ -208,10 +331,10 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
-    parser = argparse.ArgumentParser(description='定位中文稿件中值得复核的表达、重复句式与节奏画像。只读，不测 AI 率。')
-    parser.add_argument('target', type=Path, help='UTF-8 Markdown 或纯文本文件；用 - 从标准输入读取')
-    parser.add_argument('--json', action='store_true', dest='as_json', help='输出结构化的行号、原句、节奏画像与编辑建议')
-    parser.add_argument('--strict', action='store_true', help='兼容原有自动化：有 HIGH 提示时返回 1')
+    parser = argparse.ArgumentParser(description='在中文稿件中定位重复表达，统计句长和连接词。只读原稿。')
+    parser.add_argument('target', type=Path, help='UTF-8 Markdown 或纯文本文件，用 - 从标准输入读取')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 输出统计、行号、摘录与编辑建议')
+    parser.add_argument('--strict', action='store_true', help='有 HIGH 提示时返回 1')
     args = parser.parse_args()
     try:
         if str(args.target) == '-':
@@ -225,10 +348,10 @@ def main() -> int:
         print(json.dumps({'file': str(args.target), 'summary': summary,
                           'findings': [asdict(item) for item in findings]}, ensure_ascii=False, indent=2))
     else:
-        print(f'{args.target}：{len(findings)} 条编辑提示。按原意取舍，不代表 AI 率。')
+        print(f'{args.target} 共找到 {len(findings)} 处可复核的表达。')
         if summary['sentence_count']:
             print(
-                f"节奏画像（仅供参考）：正文 {summary['total_chars']} 字，"
+                f"正文 {summary['total_chars']} 字，"
                 f"{summary['sentence_count']} 句，均长 {summary['avg_sentence_len']} 字，"
                 f"句长变异系数 CV={summary['sentence_len_cv']}，"
                 f"显性连接词 {summary['connector_per_1k']}/千字。"
